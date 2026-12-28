@@ -12,34 +12,36 @@ jobs:
         with:
           submodules: recursive
 
-      - name: 2. Instalar herramientas, Bun, reparar URLs de Download AOT Root y activar Archivos
+      - name: 2. Instalar herramientas y activar Archivos
         run: |
           export HOMEBREW_NO_AUTO_UPDATE=1
           brew link --overwrite python@3.15 || true
           brew install --overwrite meson ninja || brew link --overwrite meson ninja
           brew install oven-sh/bun/bun
 
-          # 1. Actualizar ROOTFS_URL y SHA256 de Alpine 3.24.2
-          NEW_URL="https://alpinelinux.org"
-          NEW_SHA="9bf70a7f18ea44094cbb5f70c58f9af129c8214745743db0e68e5502cc2ce773"
-          sed -i '' "s|ROOTFS_URL = .*|ROOTFS_URL = $NEW_URL|g" app/*.xcconfig
-          sed -i '' "s|ROOTFS_SHA256 = .*|ROOTFS_SHA256 = $NEW_SHA|g" app/*.xcconfig
+          find app -name "*Info*.plist" | while read -r PLIST; do
+            for KEY in UIFileSharingEnabled LSSupportsOpeningDocumentsInPlace; do
+              /usr/libexec/PlistBuddy -c "Add :$KEY bool true" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Set :$KEY true" "$PLIST"
+            done
+          done
 
-          # 2. Mostrar el script Download AOT Root en el log y actualizar la versión de Go en Alpine v3.24
-          grep -rn "Download AOT Root" iSH.xcodeproj/project.pbxproj -A 35 || true
-          LATEST_GO=$(curl -fsSL https://alpinelinux.org | grep -oE 'go-1\.26\.[0-9]+-r[0-9]+\.apk' | sort -V | tail -n 1)
-          if [ -n "$LATEST_GO" ]; then
-            echo "Actualizando paquete Go en AOT Root a: $LATEST_GO"
-            sed -i '' -E "s|go-1\.26\.[0-9]+-r[0-9]+\.apk|$LATEST_GO|g" iSH.xcodeproj/project.pbxproj app/*.xcconfig scripts/*.sh 2>/dev/null || true
-          fi
+      - name: 3. Actualizar Go
+        run: |
+          GO=1.26.12
+          curl --fail --location --retry 2 -o "$RUNNER_TEMP/go.apk" "https://dl-cdn.alpinelinux.org/alpine/v3.24/community/aarch64/go-$GO-r0.apk"
+          SHA=$(shasum -a 256 "$RUNNER_TEMP/go.apk" | cut -d' ' -f1)
+          echo "Go $GO SHA256: $SHA"
+          sed -i '' "s/go-1\.26\.8-r0\.apk/go-$GO-r0.apk/" app/download-aot-root.sh
+          sed -i '' -e "s/^GO_VERSION = .*/GO_VERSION = \"$GO\"/" -e "s/^GO_ARCHIVE_SHA256 = .*/GO_ARCHIVE_SHA256 = \"$SHA\"/" scripts/package-go-rootfs.py
 
-          # 3. Activar visibilidad en la app Archivos de iOS
-          PLIST=$(find app -name "Info.plist" | head -n 1)
-          /usr/libexec/PlistBuddy -c "Add :UIFileSharingEnabled bool true" "$PLIST" || /usr/libexec/PlistBuddy -c "Set :UIFileSharingEnabled true" "$PLIST"
-          /usr/libexec/PlistBuddy -c "Add :LSSupportsOpeningDocumentsInPlace bool true" "$PLIST" || /usr/libexec/PlistBuddy -c "Set :LSSupportsOpeningDocumentsInPlace true" "$PLIST"
+          # Comprueba el paquete antes de compilar
+          tar -czf "$RUNNER_TEMP/vacio.tar.gz" -T /dev/null
+          python3 scripts/package-go-rootfs.py "$RUNNER_TEMP/vacio.tar.gz" "$RUNNER_TEMP/go.apk" "$RUNNER_TEMP/prueba.tar.gz"
 
+          # Permite que los scripts de Xcode encuentren bun
+          sed -i '' 's|shellScript = "|shellScript = "export PATH=\\"$PATH:/usr/local/bin:/opt/homebrew/bin\\"\\n|' iSH.xcodeproj/project.pbxproj
 
-      - name: 3. Compilar App de Observación (sin AOT activo)
+      - name: 4. Compilar App de Observación
         run: |
           sh scripts/build-ios-aot-bootstrap.sh "$PWD/build-obs" \
             CODE_SIGNING_ALLOWED=NO \
@@ -49,7 +51,7 @@ jobs:
           cp -r "build-obs/Build/Products/Release-iphoneos/LinuxKit AOT Bootstrap.app" Payload/
           zip -r Fase1-Observation.ipa Payload
 
-      - name: 4. Subir IPA y Binario de Símbolos
+      - name: 5. Subir IPA y binario
         uses: actions/upload-artifact@v4
         with:
           name: Fase1-Archivos-Para-Extraer-JSON
