@@ -1,0 +1,58 @@
+name: Fase 1 - Generar IPA de Observación
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-observation:
+    runs-on: macos-15
+    steps:
+      - name: 1. Clonar repositorio
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+            - name: 2. Instalar herramientas, Bun, reparar URLs de Download AOT Root y activar Archivos
+        run: |
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          brew link --overwrite python@3.15 || true
+          brew install --overwrite meson ninja || brew link --overwrite meson ninja
+          brew install oven-sh/bun/bun
+
+          # 1. Actualizar ROOTFS_URL y SHA256 de Alpine 3.24.2
+          NEW_URL="https://alpinelinux.org"
+          NEW_SHA="9bf70a7f18ea44094cbb5f70c58f9af129c8214745743db0e68e5502cc2ce773"
+          sed -i '' "s|ROOTFS_URL = .*|ROOTFS_URL = $NEW_URL|g" app/*.xcconfig
+          sed -i '' "s|ROOTFS_SHA256 = .*|ROOTFS_SHA256 = $NEW_SHA|g" app/*.xcconfig
+
+          # 2. Mostrar el script Download AOT Root en el log y actualizar la versión de Go en Alpine v3.24
+          grep -rn "Download AOT Root" iSH.xcodeproj/project.pbxproj -A 35 || true
+          LATEST_GO=$(curl -fsSL https://alpinelinux.org | grep -oE 'go-1\.26\.[0-9]+-r[0-9]+\.apk' | sort -V | tail -n 1)
+          if [ -n "$LATEST_GO" ]; then
+            echo "Actualizando paquete Go en AOT Root a: $LATEST_GO"
+            sed -i '' -E "s|go-1\.26\.[0-9]+-r[0-9]+\.apk|$LATEST_GO|g" iSH.xcodeproj/project.pbxproj app/*.xcconfig scripts/*.sh 2>/dev/null || true
+          fi
+
+          # 3. Activar visibilidad en la app Archivos de iOS
+          PLIST=$(find app -name "Info.plist" | head -n 1)
+          /usr/libexec/PlistBuddy -c "Add :UIFileSharingEnabled bool true" "$PLIST" || /usr/libexec/PlistBuddy -c "Set :UIFileSharingEnabled true" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :LSSupportsOpeningDocumentsInPlace bool true" "$PLIST" || /usr/libexec/PlistBuddy -c "Set :LSSupportsOpeningDocumentsInPlace true" "$PLIST"
+
+
+      - name: 3. Compilar App de Observación (sin AOT activo)
+        run: |
+          sh scripts/build-ios-aot-bootstrap.sh "$PWD/build-obs" \
+            CODE_SIGNING_ALLOWED=NO \
+            AOT_IMAGE_EXECUTION=0
+
+          mkdir -p Payload
+          cp -r "build-obs/Build/Products/Release-iphoneos/LinuxKit AOT Bootstrap.app" Payload/
+          zip -r Fase1-Observation.ipa Payload
+
+      - name: 4. Subir IPA y Binario de Símbolos
+        uses: actions/upload-artifact@v4
+        with:
+          name: Fase1-Archivos-Para-Extraer-JSON
+          path: |
+            Fase1-Observation.ipa
+            build-obs/Build/Products/Release-iphoneos/LinuxKit AOT Bootstrap.app/LinuxKit AOT Bootstrap
