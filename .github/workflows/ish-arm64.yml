@@ -5,7 +5,7 @@ on:
 
 jobs:
   build-stable:
-    runs-on: macos-15
+    runs-on: macos-26-intel
     steps:
       - name: 1. Clonar repositorio
         uses: actions/checkout@v4
