@@ -1,0 +1,72 @@
+name: Fase 2 - Grabar AOT (base)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  record:
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - name: 1. Clonar repositorio
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: 2. Instalar herramientas
+        run: |
+          test "$(uname -m)" = arm64
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          brew install --overwrite meson ninja || brew link --overwrite meson ninja
+          brew install oven-sh/bun/bun lld libarchive pkgconf
+
+      - name: 3. Crear contrato
+        run: |
+          mkdir -p aot-work
+          BIN=$(find aot-input -type f -name '*AOT*Bootstrap*' | head -n 1)
+          test -n "$BIN" && test -f aot-input/aot-layout.json
+          echo "APP_BIN=$PWD/$BIN" >> "$GITHUB_ENV"
+          bun tools/jit_aot/apple.ts contract "$BIN" aot-input/aot-layout.json \
+            "$PWD/aot-work/contract.json" 'Observed on the target device using the corresponding app build'
+
+      - name: 4. Compilar grabador
+        run: |
+          export PATH="$(brew --prefix lld)/bin:$PATH"
+          export PKG_CONFIG_PATH="$(brew --prefix libarchive)/lib/pkgconfig"
+          meson setup build-recorder -Djit=true -Djit_emit=true --buildtype=release
+          ninja -C build-recorder ish tools/fakefsify
+
+      - name: 5. Crear fakefs igual al de la app
+        run: |
+          D="$RUNNER_TEMP/pkg"; mkdir -p "$D"; cd "$D"
+          CDN=https://dl-cdn.alpinelinux.org/alpine/v3.24
+          ALPINE_SHA=9bf70a7f18ea44094cbb5f70c58f9af129c8214745743db0e68e5502cc2ce773
+          get() { curl --fail --location --retry 2 -o "$1" "$2"; }
+          get alpine.tar.gz $CDN/releases/aarch64/alpine-minirootfs-3.24.2-aarch64.tar.gz
+          get bun.zip https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-linux-aarch64-musl.zip
+          get libgcc.apk $CDN/main/aarch64/libgcc-15.2.0-r5.apk
+          get libstdcxx.apk "$CDN/main/aarch64/libstdc++-15.2.0-r5.apk"
+          get go.apk $CDN/community/aarch64/go-1.26.12-r0.apk
+          SHA=$(shasum -a 256 go.apk | cut -d' ' -f1)
+          cd "$GITHUB_WORKSPACE"
+          sed -i '' -e 's/^GO_VERSION = .*/GO_VERSION = "1.26.12"/' \
+            -e "s/^GO_ARCHIVE_SHA256 = .*/GO_ARCHIVE_SHA256 = \"$SHA\"/" scripts/package-go-rootfs.py
+          python3 scripts/package-bun-rootfs.py "$D/alpine.tar.gz" "$D/bun.zip" "$D/bun-root.tar.gz" \
+            $ALPINE_SHA "$D/libgcc.apk" "$D/libstdcxx.apk"
+          python3 scripts/package-go-rootfs.py "$D/bun-root.tar.gz" "$D/go.apk" "$D/root.tar.gz"
+          build-recorder/tools/fakefsify "$D/root.tar.gz" "$RUNNER_TEMP/fakefs"
+
+      - name: 6. Grabar musl, BusyBox y Bun
+        run: |
+          sed -i '' 's/^const modules = appleModules;/const modules = appleModules.slice(0, 3);/' tools/jit_aot/record-apple.ts
+          grep -q 'appleModules.slice(0, 3)' tools/jit_aot/record-apple.ts
+          bun tools/jit_aot/record-apple.ts "$PWD/build-recorder/ish" "$RUNNER_TEMP/fakefs" \
+            "$APP_BIN" "$PWD/aot-work/contract.json" "$PWD/aot-work/apple-images"
+
+      - name: 7. Guardar imágenes y registros
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AOT-imagenes-base
+          path: aot-work/
+          if-no-files-found: warn
